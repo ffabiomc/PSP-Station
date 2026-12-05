@@ -321,15 +321,19 @@ bool GameBrowser::HasSpecialFiles(std::vector<Path> &filenames) {
 
 void GameBrowser::Update() {
 	LinearLayout::Update();
+	UpdateListing();
+	if (search_.searchPending) {
+		search_.ApplySearchFilter(gameList_, false);
+	}
+}
+
+void GameBrowser::UpdateListing() {
 	if (refreshPending_) {
 		path_.Refresh();
 	}
 	if ((listingPending_ && path_.IsListingReady()) || refreshPending_) {
 		Refresh();
 		refreshPending_ = false;
-	}
-	if (search_.searchPending) {
-		search_.ApplySearchFilter(gameList_, false);
 	}
 }
 
@@ -543,6 +547,7 @@ void GameBrowser::Refresh() {
 	// Find games in the current directory and create new ones.
 	std::vector<GameButton *> dirButtons;
 	std::vector<GameButton *> gameButtons;
+	gamePaths_.clear();
 
 	listingPending_ = !path_.IsListingReady();
 
@@ -551,6 +556,7 @@ void GameBrowser::Refresh() {
 	std::vector<Path> filenames;
 	if (HasSpecialFiles(filenames)) {
 		for (size_t i = 0; i < filenames.size(); i++) {
+			gamePaths_.push_back(filenames[i]);
 			gameButtons.push_back(new GameButton(GameButtonType::Game, filenames[i], lastViewMode_, new UI::LinearLayoutParams(gridStyle ? UI::WRAP_CONTENT : UI::FILL_PARENT, UI::WRAP_CONTENT)));
 		}
 	} else if (!listingPending_) {
@@ -586,6 +592,9 @@ void GameBrowser::Refresh() {
 					}
 				}
 			} else {
+				if (isGame) {
+					gamePaths_.push_back(fileInfo[i].fullName);
+				}
 				gameButtons.push_back(new GameButton(GameButtonType::Game, fileInfo[i].fullName, lastViewMode_, new UI::LinearLayoutParams(gridStyle ? UI::WRAP_CONTENT : UI::FILL_PARENT, UI::WRAP_CONTENT)));
 			}
 		}

@@ -83,6 +83,8 @@ protected:
 	void RefreshGamesTab();
 
 	UI::TabHolder *tabHolder_ = nullptr;
+	UI::View *classicActions_ = nullptr;
+	int catalogTab_ = -1;
 
 	Path restoreFocusGamePath_;
 	std::vector<GameBrowser *> gameBrowsers_;

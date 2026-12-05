@@ -52,6 +52,7 @@
 #include "UI/InstallPkgScreen.h"
 #include "UI/Background.h"
 #include "UI/GameBrowser.h"
+#include "UI/GameButton.h"
 #include "Core/Config.h"
 #include "Core/Loaders.h"
 #include "Common/Data/Text/I18n.h"
@@ -435,6 +436,255 @@ void MainScreen::CreateMainButtons(UI::LinearLayout *parent, bool portrait) {
 	}
 }
 
+namespace {
+
+void DrawStationImage(UIContext &dc, const Bounds &bounds, Draw::Texture *texture) {
+	if (!texture) {
+		return;
+	}
+	const float scale = std::min(bounds.w / texture->Width(), bounds.h / texture->Height());
+	const float w = texture->Width() * scale;
+	const float h = texture->Height() * scale;
+	dc.Flush();
+	dc.GetDrawContext()->BindTexture(0, texture);
+	dc.Draw()->Rect(bounds.x + (bounds.w - w) * 0.5f, bounds.y + (bounds.h - h) * 0.5f, w, h, 0xFFFFFFFF);
+	dc.Flush();
+	dc.RebindTexture();
+}
+
+class StationCard : public GameButton {
+public:
+	StationCard(const Path &path, UI::LayoutParams *params)
+		: GameButton(GameButtonType::Game, path, GameBrowserViewMode::GRID, params) {}
+
+	void Draw(UIContext &dc) override {
+		const Bounds inner = bounds_.Inset(3.0f, 3.0f);
+		if (HasFocus() || down_) {
+			dc.FillRoundRect(UI::Drawable(0xFFFFDA09), bounds_, 10.0f);
+		}
+		dc.FillRoundRect(UI::Drawable(0xFF251A10), inner, 8.0f);
+		const auto info = g_gameInfoCache->GetInfo(dc.GetDrawContext(), GetPath(), GameInfoFlags::PARAM_SFO | GameInfoFlags::ICON);
+		DrawStationImage(dc, inner.Inset(0.0f, 0.0f, 0.0f, 23.0f),
+			info->Ready(GameInfoFlags::ICON) ? info->icon.texture : nullptr);
+		const Bounds caption(inner.x, inner.y2() - 25.0f, inner.w, 25.0f);
+		dc.DrawTextRectSqueeze(dc.GetTheme().uiFontSmall, ReplaceAll(info->GetTitle(), "\n", " "),
+			caption.Inset(5.0f, 0.0f), 0xFFFFFFFF, ALIGN_CENTER);
+	}
+};
+
+class StationArtwork : public UI::InertView {
+public:
+	StationArtwork(std::function<void(int)> swipe, UI::LayoutParams *params) : InertView(params), swipe_(std::move(swipe)) {}
+
+	bool Touch(const TouchInput &input) override {
+		if ((input.flags & TouchInputFlags::DOWN) && pointer_ == -1 && bounds_.Contains(input.x, input.y)) {
+			pointer_ = input.id;
+			startX_ = input.x;
+			startY_ = input.y;
+			return true;
+		}
+		if (input.id != pointer_ || !(input.flags & TouchInputFlags::UP)) {
+			return false;
+		}
+		pointer_ = -1;
+		if (!(input.flags & TouchInputFlags::CANCEL)) {
+			const float dx = input.x - startX_;
+			if (std::abs(dx) > 48.0f && std::abs(dx) > std::abs(input.y - startY_)) {
+				swipe_(dx < 0.0f ? 1 : -1);
+			}
+		}
+		return true;
+	}
+
+	void SetGame(const Path &path) { path_ = path; }
+
+	void Draw(UIContext &dc) override {
+		dc.FillRoundRect(UI::Drawable(0xFF251A10), bounds_, 10.0f);
+		auto info = g_gameInfoCache->GetInfo(dc.GetDrawContext(), path_,
+			GameInfoFlags::PARAM_SFO | GameInfoFlags::PIC1 | GameInfoFlags::ICON);
+		const auto *background = info->Ready(GameInfoFlags::PIC1) ? info->GetPIC1() : nullptr;
+		const bool hasBackground = background && background->texture;
+		Draw::Texture *texture = hasBackground ? background->texture :
+			info->Ready(GameInfoFlags::ICON) ? info->icon.texture : nullptr;
+		DrawStationImage(dc, bounds_, texture);
+		const Bounds caption(bounds_.x, bounds_.y2() - 56.0f, bounds_.w, 56.0f);
+		dc.FillRect(UI::Drawable(0xE018100A), caption);
+		dc.DrawTextRectSqueeze(dc.GetTheme().uiFont, ReplaceAll(info->GetTitle(), "\n", " "),
+			caption.Inset(12.0f, 0.0f), 0xFFFFFFFF, ALIGN_VCENTER);
+	}
+
+private:
+	Path path_;
+	std::function<void(int)> swipe_;
+	int pointer_ = -1;
+	float startX_ = 0.0f;
+	float startY_ = 0.0f;
+};
+
+class StationCatalog : public UI::LinearLayout {
+public:
+	using SelectGame = std::function<void(const Path &, bool)>;
+
+	StationCatalog(GameBrowser *games, GameBrowser *recent, bool portrait, SelectGame select,
+		std::function<void()> openBrowser, UI::EventCallback openSettings)
+		: LinearLayout(ORIENT_VERTICAL, new UI::LinearLayoutParams(UI::FILL_PARENT, UI::FILL_PARENT)),
+		  games_(games), recent_(recent), portrait_(portrait), select_(std::move(select)),
+		  openBrowser_(std::move(openBrowser)), openSettings_(std::move(openSettings)) {}
+
+	void Update() override {
+		games_->UpdateListing();
+		if (recent_) {
+			recent_->UpdateListing();
+		}
+		if (!initialized_ || allPaths_ != games_->GamePaths() || (recent_ && recentPaths_ != recent_->GamePaths())) {
+			initialized_ = true;
+			allPaths_ = games_->GamePaths();
+			if (recent_) {
+				recentPaths_ = recent_->GamePaths();
+			}
+			Build();
+		}
+		for (auto &shelf : shelves_) {
+			if (shelf.search.searchPending) {
+				shelf.search.ApplySearchFilter(shelf.cards, false);
+			}
+		}
+		LinearLayout::Update();
+	}
+
+private:
+	void Build() {
+		using namespace UI;
+		auto mm = GetI18NCategory(I18NCat::MAINMENU);
+		shelves_.clear();
+		Clear();
+
+		auto header = Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+		header->SetSpacing(8.0f);
+		header->Add(new TextView("PSP Station", ALIGN_VCENTER, false, new LinearLayoutParams(1.0f)));
+		auto search = Add(new TextEdit(query_, mm->T("Search"), mm->T("Search"), new LinearLayoutParams(FILL_PARENT, 52.0f)));
+		search->SetVisibility(query_.empty() ? V_GONE : V_VISIBLE);
+		search->OnTextChange.Add([this, search](EventParams &) {
+			query_ = search->GetText();
+			for (auto &shelf : shelves_) {
+				shelf.search.searchFilter = query_;
+				shelf.search.ApplySearchFilter(shelf.cards, false);
+			}
+		});
+		header->Add(new Button(mm->T("Search"), ImageID("I_SEARCH"), new LinearLayoutParams(WRAP_CONTENT, 56.0f)))->OnClick.Add([search](EventParams &) {
+			search->SetVisibility(V_VISIBLE);
+			UI::SetFocusedView(search, FocusFlags::CAUSE_FORCED, true);
+		});
+		header->Add(new Button("", ImageID("I_GEAR"), new LinearLayoutParams(56.0f, 56.0f)))->OnClick.Add(openSettings_);
+
+		auto scroll = Add(new ScrollView(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, FILL_PARENT, 1.0f)));
+		auto content = scroll->Add(new LinearLayout(ORIENT_VERTICAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+		content->SetSpacing(10.0f);
+		content->SetPadding(Margins(8.0f, 8.0f));
+
+		featured_.clear();
+		for (const auto *paths : {&recentPaths_, &allPaths_}) {
+			for (const auto &path : *paths) {
+				if (std::find(featured_.begin(), featured_.end(), path) == featured_.end()) {
+					featured_.push_back(path);
+				}
+				if (featured_.size() == 5) {
+					break;
+				}
+			}
+			if (featured_.size() == 5) {
+				break;
+			}
+		}
+		if (featured_.empty()) {
+			content->Add(new TextView(mm->T("CatalogEmpty", "Choose a folder with games to fill your catalog.")));
+		} else {
+			slide_ %= featured_.size();
+			art_ = content->Add(new StationArtwork([this](int direction) { MoveSlide(direction); },
+				new LinearLayoutParams(FILL_PARENT, portrait_ ? 260.0f : 168.0f)));
+			auto controls = content->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+			if (featured_.size() > 1) {
+				controls->Add(new Button("", ImageID("I_CHEVRON_LEFT"), new LinearLayoutParams(56.0f, 56.0f)))->OnClick.Add([this](EventParams &) {
+					MoveSlide(-1);
+				});
+			}
+			controls->Add(new Button(mm->T("Play"), new LinearLayoutParams(1.0f)))->OnClick.Add([this](EventParams &) {
+				select_(featured_[slide_], false);
+			});
+			controls->Add(new Button(mm->T("Details"), new LinearLayoutParams(1.0f)))->OnClick.Add([this](EventParams &) {
+				select_(featured_[slide_], true);
+			});
+			if (featured_.size() > 1) {
+				controls->Add(new Button("", ImageID("I_CHEVRON_RIGHT"), new LinearLayoutParams(56.0f, 56.0f)))->OnClick.Add([this](EventParams &) {
+					MoveSlide(1);
+				});
+			}
+			indicator_ = content->Add(new TextView("", ALIGN_HCENTER, false, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+			UpdateSlide();
+		}
+
+		AddShelf(content, mm->T("Recently Played"), recentPaths_);
+		AddShelf(content, mm->T("All Games"), allPaths_);
+		content->Add(new Button(mm->T("Classic Browser"), new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)))->OnClick.Add([this](EventParams &) {
+			openBrowser_();
+		});
+	}
+
+	void AddShelf(UI::LinearLayout *content, std::string_view title, const std::vector<Path> &paths) {
+		using namespace UI;
+		if (paths.empty()) {
+			return;
+		}
+		content->Add(new TextView(title));
+		auto scroll = content->Add(new ScrollView(ORIENT_HORIZONTAL, new LinearLayoutParams(FILL_PARENT, WRAP_CONTENT)));
+		auto cards = scroll->Add(new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(WRAP_CONTENT, WRAP_CONTENT)));
+		cards->SetSpacing(10.0f);
+		for (const Path &path : paths) {
+			auto card = cards->Add(new StationCard(path,
+				new LinearLayoutParams(portrait_ ? 152.0f : 180.0f, portrait_ ? 88.0f : 102.0f)));
+			card->OnClick.Add([this, path](EventParams &) { select_(path, false); });
+			card->OnHoldClick.Add([this, path](EventParams &) { select_(path, true); });
+		}
+		auto &shelf = shelves_.emplace_back();
+		shelf.cards = cards;
+		shelf.search.searchFilter = query_;
+		shelf.search.ApplySearchFilter(cards, false);
+	}
+
+	void MoveSlide(int direction) {
+		const size_t offset = direction > 0 ? 1 : featured_.size() - 1;
+		slide_ = (slide_ + offset) % featured_.size();
+		UpdateSlide();
+	}
+
+	void UpdateSlide() {
+		art_->SetGame(featured_[slide_]);
+		indicator_->SetText(std::to_string(slide_ + 1) + " / " + std::to_string(featured_.size()));
+	}
+
+	GameBrowser *games_;
+	GameBrowser *recent_;
+	bool portrait_;
+	SelectGame select_;
+	std::function<void()> openBrowser_;
+	UI::EventCallback openSettings_;
+	struct Shelf {
+		UI::LinearLayout *cards = nullptr;
+		ViewSearch search{};
+	};
+	std::vector<Shelf> shelves_;
+	std::string query_;
+	bool initialized_ = false;
+	size_t slide_ = 0;
+	std::vector<Path> allPaths_;
+	std::vector<Path> recentPaths_;
+	std::vector<Path> featured_;
+	StationArtwork *art_ = nullptr;
+	UI::TextView *indicator_ = nullptr;
+};
+
+}  // namespace
+
 void MainScreen::CreateViews() {
 	// Information in the top left.
 	// Back button to the bottom left.
@@ -452,6 +702,8 @@ void MainScreen::CreateViews() {
 	ViewGroup *leftColumn = tabHolder_;
 	tabHolder_->SetTag("MainScreenGames");
 	gameBrowsers_.clear();
+	classicActions_ = nullptr;
+	catalogTab_ = -1;
 
 	tabHolder_->SetClip(true);
 
@@ -471,7 +723,7 @@ void MainScreen::CreateViews() {
 
 	Button *focusButton = nullptr;
 	if (hasStorageAccess) {
-		CreateBrowserTab(Path(g_Config.currentDirectory), "Games", "How to get games", getGamesUri, BrowseFlags::STANDARD, &g_Config.iGameBrowserView2, &g_Config.fGameListScrollPosition);
+		[[maybe_unused]] GameBrowser *gamesBrowser = CreateBrowserTab(Path(g_Config.currentDirectory), "Games", "How to get games", getGamesUri, BrowseFlags::STANDARD, &g_Config.iGameBrowserView2, &g_Config.fGameListScrollPosition);
 		CreateBrowserTab(GetSysDirectory(DIRECTORY_GAME), "Homebrew & Demos", "How to get homebrew & demos", getHomebrewUri, BrowseFlags::HOMEBREW_STORE, &g_Config.iGameBrowserView3, &g_Config.fHomebrewScrollPosition);
 
 		if (g_Config.bRemoteTab && !g_Config.sLastRemoteISOServer.empty()) {
@@ -480,8 +732,32 @@ void MainScreen::CreateViews() {
 			remoteBrowser->SetHomePath(remotePath);
 		}
 
+#if PPSSPP_PLATFORM(ANDROID)
+		{
+			const bool remoteTab = g_Config.bRemoteTab && !g_Config.sLastRemoteISOServer.empty();
+			catalogTab_ = (showRecent ? 3 : 2) + (remoteTab ? 1 : 0);
+			auto selectGame = [this](const Path &path, bool details) {
+				UI::EventParams e{};
+				e.s = path.ToString();
+				if (details) {
+					OnGameSelected(e);
+				} else {
+					OnGameSelectedInstant(e);
+				}
+			};
+			tabHolder_->AddTab(mm->T("Catalog"), ImageID::invalid(),
+				new StationCatalog(gamesBrowser, showRecent ? gameBrowsers_.front() : nullptr, vertical, selectGame,
+					[this, showRecent] { tabHolder_->SetCurrentTab(showRecent ? 1 : 0, true); },
+					[this](UI::EventParams &e) { OnGameSettings(e); }));
+		}
+
+#endif
 		if (g_lastMainScreenTab >= 0 && g_lastMainScreenHadRecent == showRecent) {
 			tabHolder_->SetCurrentTab(g_lastMainScreenTab, true);
+#if PPSSPP_PLATFORM(ANDROID)
+		} else if (g_Config.iDefaultTab == 3) {
+			tabHolder_->SetCurrentTab(catalogTab_, true);
+#endif
 		} else {
 			// 0 is Recent, 1 is Games, 2 is Homebrew & Demos.
 			int defaultTab = std::clamp(g_Config.iDefaultTab, 0, 2);
@@ -556,7 +832,7 @@ void MainScreen::CreateViews() {
 		rootLayout->SetSpacing(0.0f);
 
 		leftColumn->ReplaceLayoutParams(new LinearLayoutParams(1.0f));
-		rootLayout->Add(header);
+		classicActions_ = rootLayout->Add(header);
 		rootLayout->Add(leftColumn);
 		root_->Add(rootLayout);
 
@@ -590,8 +866,12 @@ void MainScreen::CreateViews() {
 
 		LinearLayout *columns = new LinearLayout(ORIENT_HORIZONTAL, new LinearLayoutParams(1.0f));
 		columns->Add(leftColumn);
-		columns->Add(rightColumn);
+		classicActions_ = columns->Add(rightColumn);
 		root_->Add(columns);
+	}
+
+	if (catalogTab_ >= 0 && tabHolder_->GetCurrentTab() == catalogTab_) {
+		classicActions_->SetVisibility(V_GONE);
 	}
 
 	if (focusButton) {
@@ -733,6 +1013,9 @@ void MainScreen::sendMessage(UIMessage message, const char *value) {
 void MainScreen::update() {
 	UIScreen::update();
 	UpdateUIState(UISTATE_MENU);
+	if (classicActions_ && catalogTab_ >= 0) {
+		classicActions_->SetVisibility(tabHolder_->GetCurrentTab() == catalogTab_ ? UI::V_GONE : UI::V_VISIBLE);
+	}
 
 	if (packGeneration_ != GamePacker::Generation()) {
 		// A pack finished: a new file, and maybe the original gone.
@@ -1043,7 +1326,11 @@ void GridSettingsPopupScreen::CreatePopupContents(UI::ViewGroup *parent) {
 	ChoiceGroup *group = groupList->Add(new ChoiceGroup());
 
 	// Same order as GameBrowserViewMode.
-	static const char *defaultTabs[] = { "Recent", "Games", "Homebrew & Demos" };
+	static const char *defaultTabs[] = { "Recent", "Games", "Homebrew & Demos",
+#if PPSSPP_PLATFORM(ANDROID)
+		"Catalog",
+#endif
+	};
 	group->Add(new PopupMultiChoice(&g_Config.iDefaultTab, sy->T("Default tab"), defaultTabs, 0, ARRAY_SIZE(defaultTabs), I18NCat::MAINMENU, screenManager()));
 
 	ChoiceGroup *iconSizeGroup = groupList->Add(new ChoiceGroup(sy->T("Icon size")));

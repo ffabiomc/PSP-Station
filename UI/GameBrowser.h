@@ -41,6 +41,8 @@ public:
 	UI::Event OnHoldChoice;
 	UI::Event OnHighlight;
 
+	void UpdateListing();
+	const std::vector<Path> &GamePaths() const { return gamePaths_; }
 	void FocusGame(const Path &gamePath);
 	void SetPath(const Path &path);
 	void SetSearchBar(SearchBar *searchBar);
@@ -90,6 +92,7 @@ private:
 	UI::ViewGroup *gameList_ = nullptr;
 	// Same as gameList_ in the grid view, else null.
 	UI::GridLayoutList *gameGrid_ = nullptr;
+	std::vector<Path> gamePaths_;
 	PathBrowser path_;
 	int *viewMode_ = nullptr;
 	BrowseFlags browseFlags_;
